@@ -18,11 +18,14 @@ test.describe('ניווט בסרגל העליון (Navbar)', () => {
     test(`לחיצה על "${label}" מציגה את הדף הנכון`, async ({ page }) => {
       await page.goto('/');
 
-      await page.getByRole('button', { name: label, exact: true }).click();
+      // הניווט ממוקד לסרגל העליון (header), כי בדף הבית יש גם כפתורי קיצור
+      // עם חלק מאותם שמות (למשל "Golden Dataset"), ובלעדי המיקוד הבדיקה דו-משמעית.
+      const navbar = page.getByRole('banner');
+      await navbar.getByRole('button', { name: label, exact: true }).click();
       await expect(page.getByRole('heading', { name: heading })).toBeVisible();
 
       // חזרה לדף הבית, כדי לוודא שהניווט חוזרי ולא רק חד-כיווני
-      await page.getByRole('button', { name: 'Overview', exact: true }).click();
+      await navbar.getByRole('button', { name: 'Overview', exact: true }).click();
       await expect(
         page.getByRole('heading', { name: 'לומדים ומתרגלים איך בודקים GenAI & AI Agents' })
       ).toBeVisible();
