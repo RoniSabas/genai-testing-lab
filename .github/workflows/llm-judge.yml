@@ -29,8 +29,8 @@ jobs:
 
       - name: Run judge
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python eval/judge.py --tolerance 1
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python eval/judge.py --provider gemini --tolerance 1
 
       - name: Upload judge results
         if: always()

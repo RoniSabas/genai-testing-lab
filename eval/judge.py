@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-LLM-as-a-Judge: evaluate the Golden Dataset questions using Claude.
+LLM-as-a-Judge: evaluate the Golden Dataset questions using an LLM.
 
-For each question in golden_dataset.json, this script asks Claude to judge
+For each question in golden_dataset.json, this script asks an LLM to judge
 the "actual" (model) answer against the "expected" (ground-truth) answer,
 on the same 0-5 scale used in the site's demo (RAG Faithfulness / Golden
 Dataset table). It then compares the judge's score to human_score, the
@@ -16,9 +16,15 @@ the same fixed question/answer pairs, roughly agrees with a human judge.
 That is a legitimate and common first automation step for evaluating an
 LLM-as-a-Judge setup before using it to grade a live system.
 
+Two providers are supported:
+  - gemini (default): Google's Gemini API, which has a genuine free tier
+    with no credit card required (via Google AI Studio). Good for a
+    portfolio project with no budget.
+  - anthropic: Claude's API (paid, pay-as-you-go).
+
 Usage:
-    ANTHROPIC_API_KEY=sk-... python eval/judge.py
-    python eval/judge.py --tolerance 2 --model claude-haiku-5-5
+    GEMINI_API_KEY=...      python eval/judge.py --provider gemini
+    ANTHROPIC_API_KEY=sk-... python eval/judge.py --provider anthropic
 
 Known limitation: golden_dataset.json is a hand-copied mirror of the
 sample rows in src/components/GoldenDatasetTable.jsx. If that demo data
@@ -35,11 +41,14 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from anthropic import Anthropic
-
-DEFAULT_MODEL = "claude-haiku-5-5"
 DATASET_PATH = Path(__file__).parent / "golden_dataset.json"
 RESULTS_PATH = Path(__file__).parent / "results" / "latest.json"
+
+DEFAULT_PROVIDER = os.environ.get("JUDGE_PROVIDER", "gemini")
+DEFAULT_MODELS = {
+    "gemini": "gemini-2.5-flash",
+    "anthropic": "claude-haiku-5-5",
+}
 
 JUDGE_SYSTEM_PROMPT = """\
 את/ה שופט/ת איכות (LLM-as-a-Judge) לתשובות של מערכת RAG פיננסית.
@@ -78,14 +87,14 @@ def build_user_prompt(item: dict) -> str:
     )
 
 
-def judge_one(client: Anthropic, model: str, item: dict) -> JudgeResult:
-    response = client.messages.create(
-        model=model,
-        max_tokens=256,
-        system=JUDGE_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": build_user_prompt(item)}],
-    )
-    text = response.content[0].text.strip()
+def parse_judge_text(item: dict, text: str) -> JudgeResult:
+    text = text.strip()
+    # Some models wrap JSON in ```json ... ``` fences despite instructions; strip those.
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:]
+        text = text.strip()
     try:
         parsed = json.loads(text)
         score = int(parsed["score"])
@@ -102,9 +111,59 @@ def judge_one(client: Anthropic, model: str, item: dict) -> JudgeResult:
     )
 
 
+def judge_one_anthropic(client, model: str, item: dict) -> JudgeResult:
+    response = client.messages.create(
+        model=model,
+        max_tokens=256,
+        system=JUDGE_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": build_user_prompt(item)}],
+    )
+    return parse_judge_text(item, response.content[0].text)
+
+
+def judge_one_gemini(client, model: str, item: dict) -> JudgeResult:
+    from google.genai import types
+
+    response = client.models.generate_content(
+        model=model,
+        contents=build_user_prompt(item),
+        config=types.GenerateContentConfig(system_instruction=JUDGE_SYSTEM_PROMPT),
+    )
+    return parse_judge_text(item, response.text)
+
+
+def make_client(provider: str):
+    if provider == "anthropic":
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        if not api_key:
+            print("שגיאה: משתנה הסביבה ANTHROPIC_API_KEY לא מוגדר.", file=sys.stderr)
+            sys.exit(2)
+        from anthropic import Anthropic
+
+        return Anthropic(api_key=api_key)
+
+    if provider == "gemini":
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            print("שגיאה: משתנה הסביבה GEMINI_API_KEY לא מוגדר.", file=sys.stderr)
+            sys.exit(2)
+        from google import genai
+
+        return genai.Client(api_key=api_key)
+
+    print(f"שגיאה: ספק לא מוכר '{provider}'. אפשרויות: gemini, anthropic.", file=sys.stderr)
+    sys.exit(2)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=os.environ.get("JUDGE_MODEL", DEFAULT_MODEL))
+    parser.add_argument(
+        "--provider",
+        default=DEFAULT_PROVIDER,
+        choices=["gemini", "anthropic"],
+        help="ספק ה-LLM שישמש כשופט (ברירת מחדל: gemini, יש לו שכבת חינם ללא כרטיס אשראי)",
+    )
+    parser.add_argument("--model", default=None, help="שם המודל (ברירת מחדל תלויה בספק)")
     parser.add_argument(
         "--tolerance",
         type=int,
@@ -113,17 +172,15 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        print("שגיאה: משתנה הסביבה ANTHROPIC_API_KEY לא מוגדר.", file=sys.stderr)
-        return 2
+    model = args.model or os.environ.get("JUDGE_MODEL") or DEFAULT_MODELS[args.provider]
+    client = make_client(args.provider)
+    judge_one = judge_one_anthropic if args.provider == "anthropic" else judge_one_gemini
 
     dataset = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
-    client = Anthropic(api_key=api_key)
 
     results: list[JudgeResult] = []
     for item in dataset:
-        results.append(judge_one(client, args.model, item))
+        results.append(judge_one(client, model, item))
 
     RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     RESULTS_PATH.write_text(
@@ -131,7 +188,7 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    print(f"\nמודל שופט: {args.model}\n")
+    print(f"\nספק: {args.provider} | מודל שופט: {model}\n")
     print(f"{'ID':6}{'אנושי':8}{'שופט':8}{'הפרש':8}נימוק")
     failures = []
     for r in results:
